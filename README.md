@@ -24,20 +24,6 @@
 Установка и запуск (Windows)
 Клонируйте репозиторий и перейдите в папку:
 
-PowerShell
-git clone [https://github.com/ТВОЙ_НИК/minecraft-craft-helper.git](https://github.com/ТВОЙ_НИК/minecraft-craft-helper.git)
-cd minecraft-craft-helper
-Установите зависимость:
-
-PowerShell
-py -m pip install -r requirements.txt
-Запустите приложение:
-
-PowerShell
-py main.py
-Технологии
-Python (проверено на 3.15)
-
 customtkinter
 
 Стандартная библиотека: json, re, threading, urllib.request, pathlib
