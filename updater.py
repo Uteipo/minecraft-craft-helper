@@ -1,5 +1,7 @@
 import json
+import os
 import re
+import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -15,8 +17,42 @@ RU_LANG_URL = (
     "{version}/assets/minecraft/lang/ru_ru.json"
 )
 
-# Регулярка пропускает только чистые релизы (например: 1.21, 1.21.4) и отсекает снапшоты (24w14a)
+# Регулярка пропускает только чистые релизы (например: 1.21, 1.21.4, 26.1) и отсекает снапшоты (24w14a)
 RELEASE_VERSION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?$")
+_RECIPE_HINT_RE = re.compile(r"\s*\([^)]*расположени[^)]*\)", re.IGNORECASE)
+
+
+def normalize_text(text):
+    cleaned = text.lower().replace("ё", "е")
+    cleaned = re.sub(r"[^a-zа-я0-9\s]+", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def write_json_atomic(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.stem}_",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            json.dump(data, tmp_file, ensure_ascii=False, indent=2)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
 
 
 def fetch_json(url, timeout=15):
@@ -29,17 +65,26 @@ def fetch_json(url, timeout=15):
 
 
 def version_sort_key(version):
-    return tuple(int(part) for part in version.split("."))
+    parts = [int(part) for part in version.split(".")]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
 
 
 def fetch_java_versions():
     data_paths = fetch_json(DATA_PATHS_URL)
+    if not isinstance(data_paths, dict):
+        raise ValueError("Некорректный формат dataPaths.json.")
+
     pc_versions = data_paths.get("pc", {})
+    if not isinstance(pc_versions, dict):
+        raise ValueError("Некорректный раздел 'pc' в dataPaths.json.")
 
     valid_versions = [
         ver
         for ver, info in pc_versions.items()
-        if RELEASE_VERSION_RE.match(ver)
+        if isinstance(ver, str)
+        and RELEASE_VERSION_RE.match(ver)
         and isinstance(info, dict)
         and "items" in info
         and "recipes" in info
@@ -48,92 +93,193 @@ def fetch_java_versions():
     return valid_versions
 
 
+def _clean_source_tip(tip):
+    cleaned = _RECIPE_HINT_RE.sub("", tip).strip()
+    cleaned = re.sub(r"\s+\.", ".", cleaned)
+    if cleaned and tip.rstrip().endswith(".") and not cleaned.endswith("."):
+        cleaned += "."
+    return cleaned or tip
+
+
 def load_base_sources(base_recipes_file):
-    """Забирает готовые подсказки 'где взять' из локального recipes.json."""
+    """Забирает готовые общие подсказки 'где взять' из локального recipes.json."""
     sources_map = {}
-    if not Path(base_recipes_file).exists():
+    base_path = Path(base_recipes_file)
+    if not base_path.exists():
         return sources_map
 
     try:
-        with open(base_recipes_file, "r", encoding="utf-8") as file:
+        with open(base_path, "r", encoding="utf-8") as file:
             base_data = json.load(file)
+        if not isinstance(base_data, dict):
+            return sources_map
         for recipe in base_data.values():
-            for item_name, tip in recipe.get("sources", {}).items():
-                sources_map[item_name.lower()] = tip
-    except (OSError, json.JSONDecodeError):
+            if not isinstance(recipe, dict):
+                continue
+            sources = recipe.get("sources", {})
+            if not isinstance(sources, dict):
+                continue
+            for item_name, tip in sources.items():
+                if isinstance(item_name, str) and isinstance(tip, str):
+                    # Берём первое (наиболее подробное) описание и убираем подсказки про конкретную раскладку.
+                    sources_map.setdefault(
+                        normalize_text(item_name),
+                        _clean_source_tip(tip),
+                    )
+    except (OSError, json.JSONDecodeError, ValueError):
         pass
 
     return sources_map
 
 
+def _is_valid_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def extract_item_slot(slot):
+    """Возвращает (item_id, metadata, count) из разных форматов слота minecraft-data."""
+    if slot is None or isinstance(slot, bool):
+        return None, None, 0
+
+    if isinstance(slot, int):
+        return (slot, None, 1) if slot >= 0 else (None, None, 0)
+
+    if isinstance(slot, dict):
+        item_id = slot.get("id")
+        if not _is_valid_int(item_id) or item_id < 0:
+            return None, None, 0
+        metadata = slot.get("metadata")
+        if not _is_valid_int(metadata) or metadata < 0:
+            metadata = None
+        count = slot.get("count", 1)
+        if not _is_valid_int(count) or count <= 0:
+            count = 1
+        return item_id, metadata, count
+
+    if isinstance(slot, list) and slot:
+        first = slot[0]
+        if _is_valid_int(first):
+            if first < 0:
+                return None, None, 0
+            metadata = (
+                slot[1]
+                if len(slot) > 1 and _is_valid_int(slot[1]) and slot[1] >= 0
+                else None
+            )
+            return first, metadata, 1
+        return extract_item_slot(first)
+
+    return None, None, 0
+
+
 def extract_item_id(slot):
     """Достаёт числовой ID предмета из разных форматов слота в minecraft-data."""
-    if slot is None:
-        return None
-    if isinstance(slot, int):
-        return slot
-    if isinstance(slot, dict):
-        return slot.get("id")
-    if isinstance(slot, list) and slot:
-        return extract_item_id(slot[0])
-    return None
+    return extract_item_slot(slot)[0]
+
+
+def _lookup_lang_name(ru_lang, raw_name, fallback):
+    return (
+        ru_lang.get(f"block.minecraft.{raw_name}")
+        or ru_lang.get(f"item.minecraft.{raw_name}")
+        or ru_lang.get(f"tile.{raw_name}.name")
+        or ru_lang.get(f"item.{raw_name}.name")
+        or fallback
+    )
+
+
+def _build_item_maps(raw_items, ru_lang):
+    id_to_ru = {}
+    id_to_en = {}
+    id_meta_to_ru = {}
+    id_meta_to_en = {}
+
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        item_id = item.get("id")
+        raw_name = item.get("name")
+        if not _is_valid_int(item_id) or not isinstance(raw_name, str):
+            continue
+
+        en_name = item.get("displayName") or raw_name
+        ru_name = _lookup_lang_name(ru_lang, raw_name, en_name)
+        id_to_ru[item_id] = ru_name
+        id_to_en[item_id] = en_name
+
+        variations = item.get("variations")
+        if isinstance(variations, list):
+            for variation in variations:
+                if not isinstance(variation, dict):
+                    continue
+                meta = variation.get("metadata")
+                if not _is_valid_int(meta) or meta < 0:
+                    continue
+                var_en = variation.get("displayName") or en_name
+                if var_en == en_name:
+                    var_ru = ru_name
+                else:
+                    var_ru = var_en
+                id_meta_to_ru[(item_id, meta)] = var_ru
+                id_meta_to_en[(item_id, meta)] = var_en
+
+    return id_to_ru, id_to_en, id_meta_to_ru, id_meta_to_en
+
+
+def _resolve_names(item_id, meta, id_to_ru, id_to_en, id_meta_to_ru, id_meta_to_en):
+    if meta is not None and (item_id, meta) in id_meta_to_ru:
+        return id_meta_to_ru[(item_id, meta)], id_meta_to_en[(item_id, meta)]
+    if item_id in id_to_ru:
+        return id_to_ru[item_id], id_to_en[item_id]
+    fallback = f"ID:{item_id}"
+    return fallback, fallback
 
 
 def download_version_recipes(version, versions_dir, base_recipes_file, on_status=None):
+    if not isinstance(version, str) or not RELEASE_VERSION_RE.match(version):
+        raise ValueError(f"Недопустимый формат версии Java: {version!r}")
+
     def notify(text):
         if on_status:
             on_status(text)
 
     notify(f"Ищу файлы для Java {version}...")
     data_paths = fetch_json(DATA_PATHS_URL)
+    if not isinstance(data_paths, dict):
+        raise ValueError("Некорректный формат dataPaths.json.")
     pc_info = data_paths.get("pc", {}).get(version)
 
-    if not pc_info or "items" not in pc_info or "recipes" not in pc_info:
+    if not isinstance(pc_info, dict) or "items" not in pc_info or "recipes" not in pc_info:
         raise ValueError(f"В базе minecraft-data нет рецептов для версии {version}.")
 
     notify(f"Скачиваю список предметов ({version})...")
     items_url = f"{MC_DATA_BASE}/{pc_info['items']}/items.json"
     raw_items = fetch_json(items_url)
+    if not isinstance(raw_items, list):
+        raise ValueError(f"Некорректный формат items.json для версии {version}.")
 
     notify(f"Скачиваю рецепты ({version})...")
     recipes_url = f"{MC_DATA_BASE}/{pc_info['recipes']}/recipes.json"
     raw_recipes = fetch_json(recipes_url)
+    if not isinstance(raw_recipes, dict):
+        raise ValueError(f"Некорректный формат recipes.json для версии {version}.")
 
     notify(f"Пробую загрузить русский перевод ({version})...")
     try:
         ru_lang = fetch_json(RU_LANG_URL.format(version=version), timeout=10)
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+        if not isinstance(ru_lang, dict):
+            ru_lang = {}
+    except (urllib.error.URLError, OSError, json.JSONDecodeError, UnicodeDecodeError):
         ru_lang = {}
 
-    # Связываем ID предмета с русским и английским названиями
-    id_to_ru = {}
-    id_to_en = {}
-    for item in raw_items:
-        item_id = item["id"]
-        raw_name = item["name"]
-        en_name = item.get("displayName", raw_name)
-        ru_name = (
-            ru_lang.get(f"block.minecraft.{raw_name}")
-            or ru_lang.get(f"item.minecraft.{raw_name}")
-            or en_name
-        )
-        id_to_ru[item_id] = ru_name
-        id_to_en[item_id] = en_name
-
-    # Запоминаем, какие предметы вообще можно скрафтить (для подсказок по материалам)
-    craftable_names = set()
-    for result_id_str in raw_recipes:
-        if result_id_str.isdigit():
-            name = id_to_ru.get(int(result_id_str))
-            if name:
-                craftable_names.add(name.lower())
-
+    id_to_ru, id_to_en, id_meta_to_ru, id_meta_to_en = _build_item_maps(
+        raw_items, ru_lang
+    )
     base_sources = load_base_sources(base_recipes_file)
     converted = {}
 
     notify(f"Обрабатываю рецепты ({version})...")
     for result_id_str, recipe_list in raw_recipes.items():
-        if not result_id_str.isdigit() or not recipe_list:
+        if not result_id_str.isdigit() or not isinstance(recipe_list, list) or not recipe_list:
             continue
 
         result_id = int(result_id_str)
@@ -141,68 +287,102 @@ def download_version_recipes(version, versions_dir, base_recipes_file, on_status
             continue
 
         recipe = recipe_list[0]
-        result_count = recipe.get("result", {}).get("count", 1)
+        if not isinstance(recipe, dict):
+            continue
+
+        result_info = recipe.get("result")
+        result_meta = None
+        result_count = 1
+        if isinstance(result_info, dict):
+            raw_meta = result_info.get("metadata")
+            if _is_valid_int(raw_meta) and raw_meta >= 0:
+                result_meta = raw_meta
+            raw_count = result_info.get("count", 1)
+            if _is_valid_int(raw_count) and raw_count > 0:
+                result_count = raw_count
 
         ingredients_count = {}
         grid = []
 
-        if "inShape" in recipe:
+        if "inShape" in recipe and isinstance(recipe["inShape"], list):
             for row in recipe["inShape"]:
+                if not isinstance(row, list):
+                    continue
                 grid_row = []
                 for slot in row:
-                    ing_id = extract_item_id(slot)
-                    if ing_id is None or ing_id < 0:
+                    ing_id, ing_meta, ing_count = extract_item_slot(slot)
+                    if ing_id is None:
                         grid_row.append("")
                     else:
-                        ing_name = id_to_ru.get(ing_id, f"ID:{ing_id}")
+                        ing_name, _ = _resolve_names(
+                            ing_id, ing_meta, id_to_ru, id_to_en, id_meta_to_ru, id_meta_to_en
+                        )
                         grid_row.append(ing_name)
                         ingredients_count[ing_name] = (
-                            ingredients_count.get(ing_name, 0) + 1
+                            ingredients_count.get(ing_name, 0) + ing_count
                         )
                 grid.append(grid_row)
-        elif "ingredients" in recipe:
+        elif "ingredients" in recipe and isinstance(recipe["ingredients"], list):
             flat = []
             for slot in recipe["ingredients"]:
-                ing_id = extract_item_id(slot)
-                if ing_id is None or ing_id < 0:
+                ing_id, ing_meta, ing_count = extract_item_slot(slot)
+                if ing_id is None:
                     continue
-                ing_name = id_to_ru.get(ing_id, f"ID:{ing_id}")
+                ing_name, _ = _resolve_names(
+                    ing_id, ing_meta, id_to_ru, id_to_en, id_meta_to_ru, id_meta_to_en
+                )
                 flat.append(ing_name)
-                ingredients_count[ing_name] = ingredients_count.get(ing_name, 0) + 1
+                ingredients_count[ing_name] = (
+                    ingredients_count.get(ing_name, 0) + ing_count
+                )
             grid = [flat[i : i + 3] for i in range(0, len(flat), 3)]
 
         if not ingredients_count:
             continue
 
-        sources = {}
-        for ing_name in ingredients_count:
-            low_name = ing_name.lower()
-            if low_name in base_sources:
-                sources[ing_name] = base_sources[low_name]
-            elif low_name in craftable_names:
-                sources[ing_name] = "Можно скрафтить (введите это название в поиск)."
+        display_name, en_name = _resolve_names(
+            result_id, result_meta, id_to_ru, id_to_en, id_meta_to_ru, id_meta_to_en
+        )
+        key = normalize_text(display_name) or normalize_text(en_name) or f"id {result_id}"
+        if key in converted:
+            alt_key = normalize_text(f"{display_name} {en_name}")
+            if alt_key and alt_key not in converted:
+                key = alt_key
             else:
-                sources[ing_name] = (
-                    "Добывается в мире, переплавляется в печи или находится в структурах."
-                )
+                alt_key = f"{key} {result_id}"
+                if alt_key in converted:
+                    continue
+                key = alt_key
 
-        display_name = id_to_ru[result_id]
-        en_name = id_to_en[result_id]
-
-        converted[display_name.lower()] = {
+        converted[key] = {
             "name": display_name,
             "en_name": en_name,
             "result_count": result_count,
             "grid": grid,
             "ingredients": ingredients_count,
-            "sources": sources,
+            "sources": {},
         }
 
-    versions_dir = Path(versions_dir)
-    versions_dir.mkdir(parents=True, exist_ok=True)
-    target_file = versions_dir / f"{version}.json"
+    # Формируем множество реально добавленных рецептов, чтобы подсказка не вела в пустоту.
+    craftable_keys = set(converted.keys())
+    for item in converted.values():
+        craftable_keys.add(normalize_text(item["name"]))
 
-    with open(target_file, "w", encoding="utf-8") as file:
-        json.dump(converted, file, ensure_ascii=False, indent=2)
+    for item in converted.values():
+        sources = {}
+        for ing_name in item["ingredients"]:
+            norm_ing = normalize_text(ing_name)
+            if norm_ing in base_sources:
+                sources[ing_name] = base_sources[norm_ing]
+            elif norm_ing in craftable_keys:
+                sources[ing_name] = "Можно скрафтить (введите это название в поиск)."
+            else:
+                sources[ing_name] = (
+                    "Добывается в мире, переплавляется в печи или находится в структурах."
+                )
+        item["sources"] = sources
+
+    target_file = Path(versions_dir) / f"{version}.json"
+    write_json_atomic(target_file, converted)
 
     return target_file, len(converted), bool(ru_lang)
